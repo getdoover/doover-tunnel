@@ -2,8 +2,8 @@
 //! cancelled, or the relay says close; serve every inbound stream by
 //! dialling the target pinned in the session record.
 //!
-//! The device authenticates with the device agent's token, re-read on every
-//! dial because the agent rotates it. It never trusts the relay's `Open`: the
+//! The device authenticates with the device agent's token, fetched afresh on
+//! every dial because the agent rotates it. It never trusts the relay's `Open`: the
 //! target must equal what its own tunnel config says.
 
 use std::net::SocketAddr;
@@ -28,9 +28,19 @@ pub struct SessionStats {
     pub reconnects: u64,
 }
 
+/// The future [`TokenSource::token_async`] returns.
+pub type TokenFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::result::Result<String, String>> + Send + 'a>,
+>;
+
 /// Supplies the device credential for each dial.
 pub trait TokenSource: Send + Sync {
     fn token(&self) -> std::result::Result<String, String>;
+
+    /// What [`run_session`] calls; override it for a source that has to wait.
+    fn token_async(&self) -> TokenFuture<'_> {
+        Box::pin(std::future::ready(self.token()))
+    }
 }
 
 impl<F> TokenSource for F
@@ -80,7 +90,7 @@ pub async fn run_session(
             tracing::info!(sid = %session.sid, "session expired");
             return Ok(stats);
         }
-        let tok = match token.token() {
+        let tok = match token.token_async().await {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(sid = %session.sid, "device token unavailable: {e}");
@@ -274,4 +284,15 @@ where
     B: AsyncRead + AsyncWrite + Unpin,
 {
     Ok(tokio::io::copy_bidirectional(&mut a, &mut b).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_sync_source_still_works_through_token_async() {
+        let source = || Ok::<_, String>("tok".to_string());
+        assert_eq!(source.token_async().await, Ok("tok".to_string()));
+    }
 }
